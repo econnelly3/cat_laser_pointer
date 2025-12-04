@@ -65,14 +65,14 @@ void initCamera() {
 
   // For PSRAM boards we can use larger frame sizes and multiple frame buffers
   if (psramFound()) {
-    config.frame_size   = FRAMESIZE_VGA;  // 640x480 (good compromise)
-    config.jpeg_quality = 12;            // 0-63 (lower = better quality)
+    config.frame_size   = FRAMESIZE_CIF;  // Reduced from VGA for speed
+    config.jpeg_quality = 20;             // Reduced quality (higher number) for speed
     config.fb_count     = 2;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
   } else {
     config.frame_size   = FRAMESIZE_QVGA; // 320x240
-    config.jpeg_quality = 15;
+    config.jpeg_quality = 20;
     config.fb_count     = 1;
     config.fb_location  = CAMERA_FB_IN_DRAM;
     config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
@@ -108,31 +108,28 @@ void connectWiFi() {
   Serial.println("/stream");
 }
 
-// Very simple request parser: just look for "GET /stream"
-bool isStreamRequest(const String& req) {
-  return req.startsWith("GET /stream ");
+// =====================
+// HTTP Response Handlers
+// =====================
+
+void serveInfoPage(WiFiClient& client) {
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: text/html");
+  client.println("Connection: close");
+  client.println();
+  client.println("<html><body>");
+  client.println("<h1>XIAO ESP32S3 Sense Camera</h1>");
+  client.println("<p><a href=\"/stream\">Click here for stream</a></p>");
+  client.println("</body></html>");
 }
 
-void handleClient(WiFiClient& client) {
-  // Wait for request line
-  String req = client.readStringUntil('\r');
-  client.readStringUntil('\n'); // consume '\n'
+// =====================
+// Camera Streaming
+// =====================
 
-  if (!isStreamRequest(req)) {
-    // Respond with a simple info page
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/html");
-    client.println("Connection: close");
-    client.println();
-    client.println("<html><body>");
-    client.println("<h1>XIAO ESP32S3 Sense Camera</h1>");
-    client.println("<p><a href=\"/stream\">Click here for stream</a></p>");
-    client.println("</body></html>");
-    return;
-  }
-
-  Serial.println("Client requested stream");
-
+void streamMJPEG(WiFiClient& client) {
+  Serial.println("Starting MJPEG stream");
+  
   // Send MJPEG header
   const char* boundary = "frame";
   client.println("HTTP/1.1 200 OK");
@@ -140,6 +137,7 @@ void handleClient(WiFiClient& client) {
   client.println("Connection: close");
   client.println();
 
+  // Stream camera frames
   while (client.connected()) {
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
@@ -155,11 +153,24 @@ void handleClient(WiFiClient& client) {
 
     esp_camera_fb_return(fb);
 
-    // Tune this delay for performance vs. CPU temp / WiFi load
-    delay(30);  // ~30–35 fps target at low res
+    // Minimized delay for maximum frame rate
+    // delay(0) yields to other tasks without blocking significantly
+    delay(1);
   }
 
-  Serial.println("Client disconnected from stream");
+  Serial.println("Stream ended");
+}
+
+// =====================
+// HTTP Request Router
+// =====================
+
+void routeRequest(WiFiClient& client, const String& request) {
+  if (request.startsWith("GET /stream ")) {
+    streamMJPEG(client);
+  } else {
+    serveInfoPage(client);
+  }
 }
 
 void setup() {
@@ -184,7 +195,13 @@ void loop() {
   Serial.println("New client connected");
   // Simple keep-alive: give client up to ~1s to send request
   client.setTimeout(1000);
-  handleClient(client);
+  
+  // Read HTTP request
+  String request = client.readStringUntil('\r');
+  client.readStringUntil('\n'); // consume '\n'
+  
+  // Route to appropriate handler
+  routeRequest(client, request);
 
   client.stop();
   Serial.println("Client connection closed");
